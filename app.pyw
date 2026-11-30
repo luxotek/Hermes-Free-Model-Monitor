@@ -1488,7 +1488,7 @@ class App(tk.Tk):
                 else:
                     lines = [
                         "No preview, promo or expiring rows came back from the three sources.",
-                        "Hugging Face: no active is_free / $0-in-$0-out promos listed.",
+                        "Hugging Face: no promos or preview/alpha/beta/exp models listed.",
                     ]
                     if self.hf_meta.get("error"):
                         lines.append(f"HF read failed: {self.hf_meta['error']}")
