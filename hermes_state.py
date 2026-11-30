@@ -168,7 +168,8 @@ def _parse_fallback_blocks(raw):
 # own inference, "openrouter" is the OpenRouter provider. Hermes names the first
 # one "nous", which is the only translation in this table — everything else is
 # read straight off the API response.
-ROUTE_PROVIDER = {"local": "nous", "openrouter": "openrouter"}
+ROUTE_PROVIDER = {"local": "nous", "openrouter": "openrouter",
+                  "huggingface": "huggingface"}
 
 
 def provider_for_route(route):

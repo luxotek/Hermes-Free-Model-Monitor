@@ -14,6 +14,7 @@ from tkinter import messagebox, ttk
 import alerts
 import bubbles
 import hermes_state
+import hf_core
 import nous_core
 import theme
 
@@ -29,6 +30,10 @@ WIDTHS = {"Model": 360, "Context": 110, "Inputs": 160, "Output": 110,
           "Released": 110, "Flags": 200, "Source": 120}
 CFG_COLS = ("Role", "Model", "Status", "Last error", "Calls")
 CFG_WIDTHS = {"Role": 130, "Model": 250, "Status": 250, "Last error": 300, "Calls": 50}
+PROMO_COLS = ("Model", "Context", "Inputs", "Output", "Leaves", "Reason", "Source")
+PROMO_WIDTHS = {"Model": 360, "Context": 110, "Inputs": 140, "Output": 100,
+                "Leaves": 150, "Reason": 150, "Source": 120}
+NO_EXPIRY_TEXT = "none listed"
 
 SZ_INFO = 14
 SZ_POPUP = 14        # Additional info popup body
@@ -131,6 +136,7 @@ class App(tk.Tk):
         self.bind("<Configure>", self._on_resize)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.models = []
+        self.promo_models = []
         self.cfg_rows = []
         self.fallback_entries = []
         self._fallback_busy = False
@@ -487,16 +493,20 @@ class App(tk.Tk):
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True, padx=14, pady=(4, 2))
         tab_free = tk.Frame(self.nb, bg=self._c("bg"))
+        tab_promo = tk.Frame(self.nb, bg=self._c("bg"))
         tab_cfg = tk.Frame(self.nb, bg=self._c("bg"))
         self.nb.add(tab_free, text="Free models")
+        self.nb.add(tab_promo, text="Promo models")
         self.nb.add(tab_cfg, text="Hermes config")
         # Switching tabs does not necessarily resize the newly shown tree, so
         # no <Configure> fires and a scrollbar sized for the other tab (or for
         # the previous window size) stays on screen.
         self.nb.bind("<<NotebookTabChanged>>", lambda _e: self._schedule_scroll_sync())
         self._build_catalog_tab(tab_free)
+        self._build_promo_tab(tab_promo)
         self._build_config_tab(tab_cfg)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self.tree3.bind("<<TreeviewSelect>>", self._on_tree_select)
         self.tree2.bind("<<TreeviewSelect>>", self._on_tree_select)
 
     def _build_info_bar(self):
@@ -549,6 +559,33 @@ class App(tk.Tk):
         self.tree.configure(yscrollcommand=self.tree_vscroll.set, xscrollcommand=self.tree_hscroll.set)
         self.tree.bind("<Configure>", self._on_tree_configure, add="+")
 
+    def _build_promo_tab(self, parent):
+        p = self.palette
+        wrap = tk.Frame(parent, bg=p["bg"])
+        wrap.pack(fill="both", expand=True, padx=0, pady=(2, 0))
+
+        self.tree3 = ttk.Treeview(wrap, columns=PROMO_COLS, show="headings", height=12)
+        for col in PROMO_COLS:
+            self.tree3.heading(col, text=col, anchor="w")
+            self.tree3.column(col, width=PROMO_WIDTHS[col], anchor="w")
+        # Scrollbars pack before the tree — see _build_catalog_tab.
+        self.tree3_vscroll = ttk.Scrollbar(wrap, orient="vertical", command=self.tree3.yview)
+        self.tree3_vscroll.pack(side="right", fill="y")
+        self.tree3_hscroll = ttk.Scrollbar(wrap, orient="horizontal", command=self.tree3.xview)
+        self.tree3_hscroll.pack(side="bottom", fill="x")
+        self.tree3.pack(side="left", fill="both", expand=True)
+        self.tree3.configure(yscrollcommand=self.tree3_vscroll.set,
+                             xscrollcommand=self.tree3_hscroll.set)
+
+        self.tree3.tag_configure("temp", foreground=p["warn"])
+        self.tree3.tag_configure("promo", foreground=p["accent"])
+        # ttk colours a whole row, not a single cell: rows whose leaving date
+        # is unknown get the dim text so "none listed" never looks like a date.
+        self.tree3.tag_configure("no_expiry", foreground=p["dim"])
+        self.tree3.bind("<Double-1>", lambda _e: self.copy_selected())
+        self.tree3.bind("<Button-3>", self._on_promo_rclick)
+        self.tree3.bind("<Configure>", self._on_promo_configure, add="+")
+
     def _build_config_tab(self, parent):
         p = self.palette
         wrap = tk.Frame(parent, bg=p["bg"])
@@ -597,6 +634,8 @@ class App(tk.Tk):
         parts = []
         if self.catalog_meta:
             parts.append(f"{self.catalog_meta.get('free_count')} free models of {self.catalog_meta.get('catalog_rows')} total")
+            if self.catalog_meta.get("promo_count") is not None:
+                parts.append(f"{self.catalog_meta['promo_count']} promo/preview")
         if hasattr(self, "last_models"):
             parts.append(f"catalog updated {self.last_models}")
         if hasattr(self, "last_deep"):
@@ -703,17 +742,25 @@ class App(tk.Tk):
 
     def _selected_model(self):
         """(title, info, [(label, value), ...]) for the active tab's selected row."""
-        on_free = self.nb.index(self.nb.select()) == 0
-        tree = self.tree if on_free else self.tree2
+        tab = self.nb.index(self.nb.select())
+        on_free = tab == 0
+        on_promo = tab == 1
+        tree = self.tree if on_free else (self.tree3 if on_promo else self.tree2)
         sel = tree.selection()
         if not sel:
             return None
         values = tree.item(sel[0])["values"]
-        if on_free:
-            info = next((m for m in self.models if m["name"] == values[0]), None) or {}
-            facts = [("Context", values[1]), ("Inputs", values[2]),
-                     ("Output", values[3]), ("Released", values[4]),
-                     ("Flags", values[5]), ("Source", values[6])]
+        if on_free or on_promo:
+            pool = self.models if on_free else self.promo_models
+            info = next((m for m in pool if m["name"] == values[0]), None) or {}
+            if on_free:
+                facts = [("Context", values[1]), ("Inputs", values[2]),
+                         ("Output", values[3]), ("Released", values[4]),
+                         ("Flags", values[5]), ("Source", values[6])]
+            else:
+                facts = [("Context", values[1]), ("Inputs", values[2]),
+                         ("Output", values[3]), ("Leaves", values[4]),
+                         ("Reason", values[5]), ("Source", values[6])]
             return values[0], info, facts
         facts = [("Role", _plain(values[0])), ("Status", _plain(values[2])),
                  ("Last error", _plain(values[3])), ("Calls", _plain(values[4]))]
@@ -729,24 +776,27 @@ class App(tk.Tk):
             return f"https://openrouter.ai/{extra['or_slug']}", "OpenRouter"
         return "https://portal.nousresearch.com/models", "Nous Portal"
 
-    def _popup_sections(self, on_free, slug, info, facts):
+    def _popup_sections(self, on_free, slug, info, facts, on_promo=False):
         """[(label, value, palette key)] for the popup's labelled sections.
 
         The config tab keeps only the verdict and the error on the table, so
         everything it dropped lands here — lifecycle, failover, provider.
         """
         fact_map = dict(facts)
-        if on_free:
+        if on_free or on_promo:
+            keys = (("Context", "Inputs", "Output", "Released", "Flags", "Source")
+                    if on_free else
+                    ("Context", "Inputs", "Output", "Leaves", "Reason", "Source"))
             return [
-                ("Context", fact_map.get("Context", "None"), "fg"),
-                ("Inputs", fact_map.get("Inputs", "None"), "fg"),
-                ("Output", fact_map.get("Output", "None"), "fg"),
-                ("Released", fact_map.get("Released", "None"), "fg"),
-                ("Source", fact_map.get("Source", "None"), "fg"),
+                (key, fact_map.get(key, "None"),
+                 "warn" if key == "Leaves" and fact_map.get(key) == NO_EXPIRY_TEXT
+                 else "fg")
+                for key in keys
             ]
         status = fact_map.get("Status", "")
         temp = self._temp_text(info)
-        row = next((m for m in self.models if m.get("name") == slug), None)
+        pool = list(self.models) + list(self.promo_models)
+        row = next((m for m in pool if m.get("name") == slug), None)
         src = row or info or {}
         route = src.get("route") or (info or {}).get("route")
         return [
@@ -789,7 +839,8 @@ class App(tk.Tk):
             return
         title, info, facts = picked
         on_free = self.nb.index(self.nb.select()) == 0
-        chips, body, scores = self._model_detail(info, lifecycle=on_free)
+        on_promo = self.nb.index(self.nb.select()) == 1
+        chips, body, scores = self._model_detail(info, lifecycle=on_free or on_promo)
 
         win = tk.Toplevel(self)
         win.title(f"Additional info — {title}")
@@ -806,7 +857,8 @@ class App(tk.Tk):
         tk.Label(head, text=f"Additional info — {title}", bg=p["bg"], fg=p["fg"],
                  font=("Segoe UI Semibold", SZ_POPUP + 1), anchor="w", justify="left",
                  wraplength=wrap).pack(fill="x")
-        self._section_grid(head, self._popup_sections(on_free, title, info, facts), width)
+        self._section_grid(head, self._popup_sections(
+            on_free, title, info, facts, on_promo), width)
         tk.Label(head, text=chips, bg=p["bg"], fg=p["accent"], font=(FONT, SZ_POPUP_META),
                  anchor="w", justify="left", wraplength=wrap).pack(fill="x", pady=(2, 0))
         url, host = self._source_url(info)
@@ -950,6 +1002,11 @@ class App(tk.Tk):
         self._sync_hscroll(self.tree, self.tree_hscroll)
         self._schedule_scroll_sync()
 
+    def _on_promo_configure(self, _event=None):
+        self._sync_vscroll(self.tree3, self.tree3_vscroll)
+        self._sync_hscroll(self.tree3, self.tree3_hscroll)
+        self._schedule_scroll_sync()
+
     def _schedule_scroll_sync(self):
         """Re-run the scrollbar check after the resize has settled.
 
@@ -964,6 +1021,7 @@ class App(tk.Tk):
         self._scroll_sync_after_id = None
         try:
             for tree, hs, vs in ((self.tree, self.tree_hscroll, self.tree_vscroll),
+                                 (self.tree3, self.tree3_hscroll, self.tree3_vscroll),
                                  (self.tree2, self.tree2_hscroll, self.tree2_vscroll)):
                 self._sync_vscroll(tree, vs)
                 self._sync_hscroll(tree, hs)
@@ -1044,18 +1102,25 @@ class App(tk.Tk):
         def work():
             models_out = None
             meta_out = None
+            promos_out = []
+            hf_meta_out = {}
             cfg_rows = []
             usage = None
             fb_entries = []
             trouble = {}
             if models:
                 try:
-                    models_out, meta_out = nous_core.fetch_free_models()
+                    models_out, meta_out = nous_core.fetch_free_models(permanent_only=False)
                 except Exception as exc:  # noqa: BLE001
                     # Bind it: Python clears `exc` when the except block ends, so a
                     # bare closure over it raises NameError inside the callback.
                     self._safe_after(0, lambda e=exc: self._show_error(e))
                     return
+                try:
+                    promos_out, hf_meta_out = hf_core.fetch_promos()
+                except Exception as exc:  # noqa: BLE001
+                    # A failed HF read must not cost us the other two sources.
+                    hf_meta_out = {"error": str(exc)}
             if deep:
                 try:
                     cfg_rows = hermes_state.configured_models()
@@ -1073,8 +1138,10 @@ class App(tk.Tk):
             # Paint first, then spend the slow network calls on the limits line.
             # The rate-limit probe is a live completion (~4 s) and the
             # OpenRouter pool another request; neither should hold the panels.
-            self._safe_after(0, lambda: self._show(
-                models_out, meta_out, cfg_rows, usage, fb_entries, trouble))
+            self._safe_after(0, lambda m=models_out, mt=meta_out, cr=cfg_rows,
+                             u=usage, fb=fb_entries, tr=trouble, po=promos_out,
+                             hm=hf_meta_out: self._show(
+                                 m, mt, cr, u, fb, tr, promos=po, hf_meta=hm))
             if deep:
                 try:
                     limits = self._probe_limits(cfg_rows)
@@ -1114,7 +1181,7 @@ class App(tk.Tk):
         if info is None and slug.endswith(":free"):
             info = self.catalog_lookup.get(slug[: -len(":free")])
         if info is None:
-            for model in self.models:
+            for model in list(self.models) + list(self.promo_models):
                 if model["name"] == slug:
                     return model
         return info or {}
@@ -1131,6 +1198,22 @@ class App(tk.Tk):
         if end:
             return f"ends {end}"
         return "-"
+
+    @staticmethod
+    def _expires_text(info):
+        """Leaving date for the promo column; a word, never a blank or dash."""
+        end = str((info or {}).get("end") or "").strip()
+        return end if end else NO_EXPIRY_TEXT
+
+    @staticmethod
+    def _promo_reason(info):
+        extra = (info or {}).get("extra") or {}
+        if extra.get("reason"):
+            return str(extra["reason"])
+        temp = str((info or {}).get("temp") or "").strip()
+        if temp:
+            return temp.upper()
+        return "expiring" if (info or {}).get("end") else "-"
 
     @staticmethod
     def _stamp_text(stamp):
@@ -1245,6 +1328,29 @@ class App(tk.Tk):
             ),
         )
 
+    def _insert_promo(self, model):
+        ctx = model.get("context")
+        out = model.get("output")
+        if not model.get("end"):
+            tag = "no_expiry"
+        elif model.get("temp"):
+            tag = "temp"
+        else:
+            tag = "promo"
+        self.tree3.insert(
+            "", "end",
+            values=(
+                model["name"],
+                f"{ctx:,}" if ctx else "?",
+                model["inputs"],
+                f"{out:,}" if out else "?",
+                self._expires_text(model),
+                self._promo_reason(model),
+                model["source"],
+            ),
+            tags=(tag,),
+        )
+
     def _render_config(self, rows, usage, trouble=None, limits=None):
         trouble = trouble or {}
         self.cfg_rows = rows
@@ -1325,20 +1431,35 @@ class App(tk.Tk):
             )
         self.limits.configure(text="   ·   ".join(parts) or "Free-tier limits unknown — hit Refresh")
 
-    def _show(self, models, meta, cfg_rows, usage, fb_entries=None, trouble=None, limits=None):
+    def _show(self, models, meta, cfg_rows, usage, fb_entries=None, trouble=None,
+              limits=None, promos=None, hf_meta=None):
         self._busy = False
         if fb_entries is not None:
             self.fallback_entries = fb_entries
         stamp = datetime.datetime.now().strftime("%H:%M")
         if models is not None:
-            self.models = models
+            permanent = [r for r in models if not r.get("temp") and not r.get("end")]
+            temp_rows = [r for r in models if r.get("temp") or r.get("end")]
+            self.models = permanent
+            seen = set()
+            promo_rows = []
+            for row in temp_rows + list(promos or []):
+                if row.get("name") in seen:
+                    continue
+                seen.add(row.get("name"))
+                promo_rows.append(row)
+            self.promo_models = promo_rows
+            self.hf_meta = hf_meta or {}
+            if meta is not None:
+                meta["free_count"] = len(permanent)
+                meta["promo_count"] = len(self.promo_models)
             self.catalog_meta = meta
             self.catalog_lookup = (meta or {}).get("catalog_lookup", {})
             if hasattr(self, "tree"):
                 self.tree.delete(*self.tree.get_children())
-                for model in models:
+                for model in permanent:
                     self._insert(model)
-                if models:
+                if permanent:
                     self._clear_empty("models")
                 else:
                     self._empty_overlay(
@@ -1348,6 +1469,24 @@ class App(tk.Tk):
                          "Tip: check your login with `hermes setup`, then hit Refresh."],
                     )
                 self._autofit_columns(self.tree, self.tree_hscroll, self.tree_vscroll)
+            if hasattr(self, "tree3"):
+                self.tree3.delete(*self.tree3.get_children())
+                for model in self.promo_models:
+                    self._insert_promo(model)
+                if self.promo_models:
+                    self._clear_empty("promo")
+                else:
+                    lines = [
+                        "No preview, promo or expiring rows came back from the three sources.",
+                        "Hugging Face: no active is_free / $0-in-$0-out promos listed.",
+                    ]
+                    if self.hf_meta.get("error"):
+                        lines.append(f"HF read failed: {self.hf_meta['error']}")
+                    self._empty_overlay(
+                        "promo", self.tree3.master,
+                        "No promo models right now", lines,
+                    )
+                self._autofit_columns(self.tree3, self.tree3_hscroll, self.tree3_vscroll)
             self.last_models = stamp
         if usage is not None:
             self._render_config(cfg_rows, usage, trouble, limits)
@@ -1455,7 +1594,8 @@ class App(tk.Tk):
         if not sel:
             return
         values = tree.item(sel[0])["values"]
-        self.selected_slug = values[0] if tree is self.tree else _plain(values[1]).replace(" ", "")
+        self.selected_slug = (_plain(values[1]).replace(" ", "")
+                              if tree is self.tree2 else values[0])
         if self.set_main_btn is not None:
             self.set_main_btn.state(["!disabled"])
         if getattr(self, "info_btn", None) is not None:
@@ -1528,21 +1668,24 @@ class App(tk.Tk):
         slug = self.selected_slug
         if not slug:
             return
-        free_names = {m["name"] for m in self.models}
-        if slug not in free_names:
+        pool = list(self.models) + list(self.promo_models)
+        row = next((m for m in pool if m.get("name") == slug), None)
+        if row is None:
             messagebox.showwarning(
-                "No model selected", f"{slug} isn't on the live free model list.\nPick a model in the Free models table."
+                "No model selected", f"{slug} isn't on the live model lists.\nPick a model in the Free or Promo models table."
             )
             return
-        row = next((m for m in self.models if m.get("name") == slug), None)
         if (row and row.get("route") == "openrouter"
                 and not nous_core.openrouter_key()):
             self._flash_status(f"OpenRouter token needed for {slug}")
             self._show_openrouter_help(slug)
             return
+        promo_names = {m["name"] for m in self.promo_models}
+        note = ("\n\nNOTE: this is a preview/promo — it can expire or change."
+                if slug in promo_names else "")
         if not messagebox.askyesno(
             "Set main model",
-            f"Set Hermes main model to:\n\n{slug}\n\nHermes picks it up from the next turn.\n\nFor this chat only: /model {slug}",
+            f"Set Hermes main model to:\n\n{slug}\n\nHermes picks it up from the next turn.\n\nFor this chat only: /model {slug}{note}",
         ):
             return
         try:
@@ -1565,9 +1708,12 @@ class App(tk.Tk):
         self._flash_status("Copied: " + text)
 
     def copy_selected(self):
-        if not self.tree.selection():
+        tab = self.nb.index(self.nb.select())
+        tree = self.tree if tab == 0 else (self.tree3 if tab == 1 else self.tree2)
+        if not tree.selection():
             return
-        self._copy(self.tree.item(self.tree.selection()[0])["values"][0])
+        index = 1 if tree is self.tree2 else 0
+        self._copy(_plain(tree.item(tree.selection()[0])["values"][index]))
 
     def copy_row(self, tree):
         if not tree.selection():
@@ -1584,6 +1730,15 @@ class App(tk.Tk):
         self.tree.selection_set(row)
         self.tree.focus_set()
         self.selected_slug = self.tree.item(row)["values"][0]
+        self._popup_free_menu(event)
+
+    def _on_promo_rclick(self, event):
+        row = self.tree3.identify_row(event.y)
+        if not row:
+            return
+        self.tree3.selection_set(row)
+        self.tree3.focus_set()
+        self.selected_slug = self.tree3.item(row)["values"][0]
         self._popup_free_menu(event)
 
     def _menu(self, parent=None):
@@ -1628,7 +1783,8 @@ class App(tk.Tk):
         is OpenRouter by definition, so this is data rather than an assumption
         that everything is Nous.
         """
-        row = next((m for m in self.models if m.get("name") == slug), None)
+        pool = list(self.models) + list(self.promo_models)
+        row = next((m for m in pool if m.get("name") == slug), None)
         provider = hermes_state.provider_for_route((row or {}).get("route"))
         if provider is None:
             self._flash_status(f"Cannot tell which provider serves {slug} — hit Refresh")
