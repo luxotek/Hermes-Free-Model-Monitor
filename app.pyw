@@ -740,6 +740,21 @@ class App(tk.Tk):
         height = min(win.winfo_reqheight(), self.winfo_screenheight() - 80)
         self._place_window(win, width, height)
 
+    def _selected_row(self):
+        """Exact row behind the current selection — name alone is ambiguous now
+        that the same slug can appear once per promo source."""
+        tab = self.nb.index(self.nb.select())
+        if tab not in (0, 1):
+            return None
+        tree, pool = (self.tree, self.models) if tab == 0 else (self.tree3, self.promo_models)
+        sel = tree.selection()
+        if not sel:
+            return None
+        values = tree.item(sel[0])["values"]
+        source = values[6] if len(values) > 6 else None
+        return next((m for m in pool if m.get("name") == values[0]
+                     and (tab == 0 or m.get("source") == source)), None)
+
     def _selected_model(self):
         """(title, info, [(label, value), ...]) for the active tab's selected row."""
         tab = self.nb.index(self.nb.select())
@@ -751,8 +766,7 @@ class App(tk.Tk):
             return None
         values = tree.item(sel[0])["values"]
         if on_free or on_promo:
-            pool = self.models if on_free else self.promo_models
-            info = next((m for m in pool if m["name"] == values[0]), None) or {}
+            info = self._selected_row() or {}
             if on_free:
                 facts = [("Context", values[1]), ("Inputs", values[2]),
                          ("Output", values[3]), ("Released", values[4]),
@@ -1441,14 +1455,10 @@ class App(tk.Tk):
             permanent = [r for r in models if not r.get("temp") and not r.get("end")]
             temp_rows = [r for r in models if r.get("temp") or r.get("end")]
             self.models = permanent
-            seen = set()
-            promo_rows = []
-            for row in temp_rows + list(promos or []):
-                if row.get("name") in seen:
-                    continue
-                seen.add(row.get("name"))
-                promo_rows.append(row)
-            self.promo_models = promo_rows
+            # Keep every source's row: an HF promo and an OpenRouter promo for
+            # the same slug can have different reach and different lifetimes.
+            # The Source/Reason columns are what tell them apart.
+            self.promo_models = temp_rows + list(promos or [])
             self.hf_meta = hf_meta or {}
             if meta is not None:
                 meta["free_count"] = len(permanent)
@@ -1668,8 +1678,9 @@ class App(tk.Tk):
         slug = self.selected_slug
         if not slug:
             return
-        pool = list(self.models) + list(self.promo_models)
-        row = next((m for m in pool if m.get("name") == slug), None)
+        row = self._selected_row() or next(
+            (m for m in list(self.models) + list(self.promo_models)
+             if m.get("name") == slug), None)
         if row is None:
             messagebox.showwarning(
                 "No model selected", f"{slug} isn't on the live model lists.\nPick a model in the Free or Promo models table."
@@ -1783,8 +1794,9 @@ class App(tk.Tk):
         is OpenRouter by definition, so this is data rather than an assumption
         that everything is Nous.
         """
-        pool = list(self.models) + list(self.promo_models)
-        row = next((m for m in pool if m.get("name") == slug), None)
+        row = self._selected_row() or next(
+            (m for m in list(self.models) + list(self.promo_models)
+             if m.get("name") == slug), None)
         provider = hermes_state.provider_for_route((row or {}).get("route"))
         if provider is None:
             self._flash_status(f"Cannot tell which provider serves {slug} — hit Refresh")
