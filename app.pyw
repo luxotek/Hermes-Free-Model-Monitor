@@ -1764,6 +1764,11 @@ class App(tk.Tk):
         slug = self.selected_slug
         menu = self._menu()
 
+        main = self._menu(menu)
+        main.add_command(label="Set as main model",
+                         command=self.set_main_model)
+        menu.add_cascade(label="Main model", menu=main)
+
         add = self._menu(menu)
         add.add_command(label="at the end", command=lambda: self._add_fallback(slug, None))
         add.add_command(label="at the top (new #1)", command=lambda: self._add_fallback(slug, 0))
